@@ -1,0 +1,70 @@
+# Builds the Docker image, pushes it to Amazon ECR and runs it on an EC2 instance.
+# Runs only when started by hand: Actions tab -> "Deploy to AWS" -> Run workflow.
+# Needs the repository secrets listed in docs/AWS_DEPLOYMENT.md.
+name: Deploy to AWS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push image
+        id: image
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          REPOSITORY: ${{ secrets.ECR_REPOSITORY }}
+        run: |
+          IMAGE="$REGISTRY/$REPOSITORY:${GITHUB_SHA::7}"
+          docker build -t "$IMAGE" -t "$REGISTRY/$REPOSITORY:latest" .
+          docker push "$IMAGE"
+          docker push "$REGISTRY/$REPOSITORY:latest"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+          echo "registry=$REGISTRY" >> "$GITHUB_OUTPUT"
+
+      - name: Run the new image on EC2
+        uses: appleboy/ssh-action@v1
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}
+          REGISTRY: ${{ steps.image.outputs.registry }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          DB_URL: ${{ secrets.DB_URL }}
+          DB_USERNAME: ${{ secrets.DB_USERNAME }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ec2-user
+          key: ${{ secrets.EC2_SSH_KEY }}
+          envs: IMAGE,REGISTRY,AWS_REGION,DB_URL,DB_USERNAME,DB_PASSWORD,JWT_SECRET
+          script: |
+            set -e
+            aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$REGISTRY"
+            docker pull "$IMAGE"
+            docker rm -f expense-api 2>/dev/null || true
+            docker run -d --name expense-api --restart unless-stopped -p 8080:8080 \
+              -e DB_URL="$DB_URL" -e DB_USERNAME="$DB_USERNAME" -e DB_PASSWORD="$DB_PASSWORD" \
+              -e JWT_SECRET="$JWT_SECRET" "$IMAGE"
+            docker image prune -f
+            for i in $(seq 1 30); do
+              if curl -sf http://localhost:8080/actuator/health > /dev/null; then echo "App is healthy"; exit 0; fi
+              sleep 3
+            done
+            echo "App did not become healthy"; docker logs --tail 100 expense-api; exit 1
